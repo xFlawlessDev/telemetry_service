@@ -17,6 +17,8 @@ const INSTALL_ID_NAMESPACE: Uuid = Uuid::from_u128(0x6f9a1c4e_2b7d_4f0a_9c31_5d8
 pub struct ActivationState {
     pub install_id: Uuid,
     pub activated: bool,
+    #[serde(default)]
+    pub initial_request_succeeded: bool,
     pub activation_id: Option<String>,
     pub attempt_count: u64,
     pub first_seen_utc: String,
@@ -30,6 +32,7 @@ impl ActivationState {
         Self {
             install_id: Uuid::new_v4(),
             activated: false,
+            initial_request_succeeded: false,
             activation_id: None,
             attempt_count: 0,
             first_seen_utc: now_utc,
@@ -48,6 +51,11 @@ impl ActivationState {
         self.activation_id = Some(activation_id);
         self.last_error = None;
     }
+
+    pub fn mark_initial_request_succeeded(&mut self) {
+        self.initial_request_succeeded = true;
+        self.last_error = None;
+    }
 }
 
 /// Derive a stable install id from the hardware serial number. The same device
@@ -56,6 +64,30 @@ impl ActivationState {
 #[must_use]
 pub fn derive_install_id(serial_number: &str) -> Uuid {
     Uuid::new_v5(&INSTALL_ID_NAMESPACE, serial_number.as_bytes())
+}
+
+#[must_use]
+pub fn derive_request_id(install_id: Uuid, stage: &str) -> Uuid {
+    Uuid::new_v5(&install_id, stage.as_bytes())
+}
+
+#[cfg(test)]
+mod request_id_tests {
+    use super::*;
+
+    #[test]
+    fn derive_request_id_should_be_stable_per_install_and_stage() {
+        let install_id = derive_install_id("0223290070363009024");
+
+        assert_eq!(
+            derive_request_id(install_id, "without-location"),
+            derive_request_id(install_id, "without-location")
+        );
+        assert_ne!(
+            derive_request_id(install_id, "without-location"),
+            derive_request_id(install_id, "with-location")
+        );
+    }
 }
 
 pub async fn load_existing_or_new_state(path: &Path) -> AppResult<ActivationState> {
@@ -194,5 +226,19 @@ mod tests {
             derive_install_id("0223290070363009024"),
             derive_install_id("0223290070363009025")
         );
+    }
+
+    #[tokio::test]
+    async fn initial_request_success_should_survive_state_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activation_state.json");
+        let mut state = ActivationState::new(now_utc());
+        state.mark_initial_request_succeeded();
+
+        save_state_atomic(&path, &state).await.unwrap();
+        let restored = load_existing_or_new_state(&path).await.unwrap();
+
+        assert!(restored.initial_request_succeeded);
+        assert!(!restored.activated);
     }
 }

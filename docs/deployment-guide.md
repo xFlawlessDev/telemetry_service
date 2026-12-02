@@ -165,13 +165,14 @@ Jika binary sudah ada di `C:\Program Files\TelemetryService` dan tidak ada sumbe
 
 Saat user pertama login, Scheduled Task menjalankan agent. Agent akan:
 
-1. membuat state baru di memory;
-2. collect hardware, lalu **paksa nyalakan Windows geolocation** (consent registry + service `lfsvc`) dan tunggu sampai koordinat benar-benar didapat;
-3. kirim aktivasi (serial, `app_version`, dan koordinat; `ip_public` dan `logs` ikut secara default);
-4. retry jika offline/server belum tersedia tanpa menulis local state (mode debug menyimpan `activation_state.json`);
-5. hapus startup task, lalu exit.
+1. memuat state aktivasi lokal;
+2. mengirim request awal tanpa lokasi hanya jika belum pernah sukses, lalu menyimpan status sukses sebelum menunggu lokasi;
+3. setelah restart, melewati request awal jika status tersebut sudah tersimpan dan melanjutkan menunggu koordinat di luar block zone;
+4. mengirim request dengan lokasi setelah koordinat tersedia;
+5. retry jika offline/server belum tersedia;
+6. setelah request dengan lokasi sukses, menghapus startup task dan keluar.
 
-> **Catatan flag:** `ip_public` dan `logs` **aktif** secara default, jadi build produksi mengirim IP publik dan log aktivasi untuk kebutuhan trace. Set `TELEMETRY_SEND_IP_PUBLIC=0` dan/atau `TELEMETRY_SEND_LOGS=0` di `.env` bila ingin mematikannya, lalu build ulang. `app_version` selalu ikut terkirim dan tidak bisa dimatikan. `TELEMETRY_DEBUG` tetap opt-in: build produksi tanpa flag itu tidak menulis state maupun file log lokal.
+> **Catatan state:** mode produksi menyimpan `activation_state.json` berisi status tahap aktivasi agar request pertama tidak diulang setelah restart. State dibersihkan bersama folder aplikasi saat self-delete berhasil.
 
 > **Catatan jaringan:** `ip_public` aktif secara default, jadi agent menghubungi endpoint IP (`TELEMETRY_IP_PUBLIC_URL` bila diset, lalu `api.ipify.org` sebagai fallback) selain `register.axiooworld.com`. Kalau lookup gagal atau diblokir, field dikirim sebagai `null` dan aktivasi tetap lanjut. Pastikan host ini diizinkan di jaringan target, atau matikan field-nya dengan `TELEMETRY_SEND_IP_PUBLIC=0`.
 

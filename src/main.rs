@@ -158,39 +158,86 @@ async fn run(
     if DEBUG {
         run_with_state(config, paths, options, log_buffer).await
     } else {
-        run_stateless(config, options, log_buffer).await
+        run_stateless(config, paths, options, log_buffer).await
     }
 }
 
-/// Production path: writes no local files at all. The installation is removed
-/// after success and logs are disabled, so `--self-delete-on-success` leaves
-/// the machine clean. The install id is derived from the hardware serial
-/// number, keeping the activation request idempotent across retries.
+/// Production path persists only request-stage completion. The installation is
+/// removed after the location-complete request succeeds.
 async fn run_stateless(
     config: AppConfig,
+    paths: AppPaths,
     options: RuntimeOptions,
     log_buffer: LogBuffer,
 ) -> AppResult<()> {
+    let mut state = load_existing_or_new_state(&paths.state_file).await?;
+    if state.activated {
+        cleanup_autostart(&config).await?;
+        schedule_app_removal_if_requested(options);
+        return Ok(());
+    }
     let client = ActivationClient::new(&config)?;
-    let device = collect_device_registration(&config, &log_buffer, client.http_client()).await?;
+    let device =
+        collect_device_registration_without_location(&config, &log_buffer, client.http_client())
+            .await?;
+    state.install_id = state::derive_install_id(&device.serial_number);
     if options.print_payload {
         println!("{}", payload_debug_string(&device));
     }
 
-    let install_id = state::derive_install_id(&device.serial_number);
-    let mut attempt_count: u64 = 0;
+    let install_id = state.install_id;
+    let early_request_id = state::derive_request_id(install_id, "without-location");
+    let location_request_id = state::derive_request_id(install_id, "with-location");
+    let mut attempt_count: u64 = state.attempt_count;
 
+    if !state.initial_request_succeeded {
+        loop {
+            attempt_count = attempt_count.saturating_add(1);
+            log_buffer.set_attempt(attempt_count);
+            match client
+                .activate(
+                    early_request_id,
+                    &device.clone().with_logs(log_buffer.snapshot_json()),
+                )
+                .await
+            {
+                Ok(_) => {
+                    state.mark_initial_request_succeeded();
+                    save_state_atomic(&paths.state_file, &state).await?;
+                    break;
+                }
+                Err(ActivationFailure::Fatal(reason)) => {
+                    return Err(AppError::FatalActivation(reason));
+                }
+                Err(ActivationFailure::Retryable {
+                    retry_after,
+                    reason,
+                }) => {
+                    warn!(%reason, attempt = attempt_count, "location-free registration retryable failure");
+                    if options.once || !config.retry_forever {
+                        return Ok(());
+                    }
+                    sleep_with_log(
+                        retry_after.unwrap_or_else(|| retry::backoff_delay(&config, attempt_count)),
+                    )
+                    .await;
+                }
+            }
+        }
+    } else {
+        info!(install_id = %state.install_id, "location-free registration already succeeded; skipping request");
+    }
+
+    let device = collect_device_registration_with_location(&config, &log_buffer, device).await?;
     loop {
         attempt_count = attempt_count.saturating_add(1);
         log_buffer.set_attempt(attempt_count);
-        info!(
-            install_id = %install_id,
-            attempt = attempt_count,
-            "activation attempt"
-        );
+        info!(install_id = %install_id, attempt = attempt_count, "location registration attempt");
         let device = device.clone().with_logs(log_buffer.snapshot_json());
-        match client.activate(install_id, &device).await {
+        match client.activate(location_request_id, &device).await {
             Ok(_) => {
+                state.mark_activated(install_id.to_string());
+                save_state_atomic(&paths.state_file, &state).await?;
                 info!(%install_id, attempt = attempt_count, "registration succeeded");
                 cleanup_autostart(&config).await?;
                 schedule_app_removal_if_requested(options);
@@ -207,9 +254,10 @@ async fn run_stateless(
                 if options.once || !config.retry_forever {
                     return Ok(());
                 }
-                let delay =
-                    retry_after.unwrap_or_else(|| retry::backoff_delay(&config, attempt_count));
-                sleep_with_log(delay).await;
+                sleep_with_log(
+                    retry_after.unwrap_or_else(|| retry::backoff_delay(&config, attempt_count)),
+                )
+                .await;
             }
         }
     }
@@ -237,12 +285,56 @@ async fn run_with_state(
     }
 
     let client = ActivationClient::new(&config)?;
-    let device = collect_device_registration(&config, &log_buffer, client.http_client()).await?;
+    let device =
+        collect_device_registration_without_location(&config, &log_buffer, client.http_client())
+            .await?;
     if options.print_payload {
         let payload = payload_debug_string(&device);
         println!("{payload}");
         info!(%payload, "activation payload");
     }
+
+    let early_request_id = state::derive_request_id(state.install_id, "without-location");
+    let location_request_id = state::derive_request_id(state.install_id, "with-location");
+    if !state.initial_request_succeeded {
+        loop {
+            state.record_attempt(now_utc());
+            log_buffer.set_attempt(state.attempt_count);
+            match client
+                .activate(
+                    early_request_id,
+                    &device.clone().with_logs(log_buffer.snapshot_json()),
+                )
+                .await
+            {
+                Ok(_) => {
+                    state.mark_initial_request_succeeded();
+                    save_state_atomic(&paths.state_file, &state).await?;
+                    break;
+                }
+                Err(ActivationFailure::Fatal(reason)) => {
+                    return Err(AppError::FatalActivation(reason));
+                }
+                Err(ActivationFailure::Retryable {
+                    retry_after,
+                    reason,
+                }) => {
+                    warn!(%reason, attempt = state.attempt_count, "location-free registration retryable failure");
+                    if options.once || !config.retry_forever {
+                        return Ok(());
+                    }
+                    sleep_with_log(
+                        retry_after
+                            .unwrap_or_else(|| retry::backoff_delay(&config, state.attempt_count)),
+                    )
+                    .await;
+                }
+            }
+        }
+    } else {
+        info!(install_id = %state.install_id, "location-free registration already succeeded; skipping request");
+    }
+    let device = collect_device_registration_with_location(&config, &log_buffer, device).await?;
 
     loop {
         state.record_attempt(now_utc());
@@ -254,7 +346,7 @@ async fn run_with_state(
         );
         let device = device.clone().with_logs(log_buffer.snapshot_json());
 
-        match client.activate(state.install_id, &device).await {
+        match client.activate(location_request_id, &device).await {
             Ok(_) => {
                 state.mark_activated(state.install_id.to_string());
                 save_state_atomic(&paths.state_file, &state).await?;
@@ -290,12 +382,9 @@ async fn run_with_state(
     }
 }
 
-/// Location is a hard requirement: the activation POST is only sent once real
-/// coordinates are available and the device is outside any configured block
-/// zone. When Windows geolocation is off or denied, the agent force-enables it
-/// through the consent registry and the location service, then keeps polling.
-/// The POST is suppressed until coordinates are obtained.
-async fn wait_for_usable_location(config: &AppConfig) {
+/// Location is required for the second request. The first request is sent
+/// before waiting here, so unavailable geolocation cannot hold all data.
+async fn wait_for_usable_location(config: &AppConfig) -> location::LocationSnapshot {
     let mut forced = false;
     loop {
         if !forced {
@@ -314,7 +403,7 @@ async fn wait_for_usable_location(config: &AppConfig) {
                     longitude = location.longitude,
                     "location acquired; proceeding with activation"
                 );
-                return;
+                return location;
             }
             BlockDecision::Blocked => {
                 info!(
@@ -348,7 +437,7 @@ fn usable_location_decision(
     }
 }
 
-async fn collect_device_registration(
+async fn collect_device_registration_without_location(
     config: &AppConfig,
     log_buffer: &LogBuffer,
     http_client: &reqwest::Client,
@@ -357,35 +446,36 @@ async fn collect_device_registration(
     let serial_number = hardware.serial_number().ok_or_else(|| {
         AppError::FatalActivation("no usable hardware serial number found".to_owned())
     })?;
-
-    wait_for_usable_location(config).await;
-
-    let location = location::get_location(config.geolocation_timeout).await;
-    if location.latitude.is_none() || location.longitude.is_none() {
-        warn!(
-            access_status = %location.access_status,
-            "geolocation unavailable; coordinates will be sent as null"
-        );
-    }
     let ip_public = resolve_public_ip(config, http_client).await;
     info!(
         app_version = APP_VERSION,
         has_identifier = hardware.has_identifier(),
         serial_number,
-        access_status = %location.access_status,
-        has_coordinates = location.latitude.is_some() && location.longitude.is_some(),
         ip_public = ?ip_public,
         "device identity collected"
     );
     Ok(DeviceRegistration {
         serial_number: serial_number.to_owned(),
         app_version: APP_VERSION.to_owned(),
-        latitude: location.latitude,
-        longitude: location.longitude,
-        accuracy_meters: location.accuracy_meters,
+        latitude: None,
+        longitude: None,
+        accuracy_meters: None,
         ip_public,
         logs: log_buffer.snapshot_json(),
     })
+}
+
+async fn collect_device_registration_with_location(
+    config: &AppConfig,
+    log_buffer: &LogBuffer,
+    mut device: DeviceRegistration,
+) -> AppResult<DeviceRegistration> {
+    let location = wait_for_usable_location(config).await;
+    device.latitude = location.latitude;
+    device.longitude = location.longitude;
+    device.accuracy_meters = location.accuracy_meters;
+    device.logs = log_buffer.snapshot_json();
+    Ok(device)
 }
 
 /// Resolve the public IP only when the feature flag is enabled, so disabled

@@ -5,7 +5,7 @@ Windows activation background agent written in Rust.
 ## Behavior
 
 - Starts automatically at user logon via a self-deleting Scheduled Task.
-- Writes no local files in production mode; no install id, state, timestamps, or logs.
+- Persists only request-stage completion in `%ProgramData%\TelemetryService\activation_state.json`; successful location-free registration is skipped after restart.
 - Collects hardware serial number.
 - **Requires** Windows geolocation coordinates: force-enables location silently, and holds the POST until coordinates are available.
 - Optionally suppresses all POSTs while the device is inside a configured coordinate block zone.
@@ -100,7 +100,7 @@ Only HTTP `200 OK` with JSON `result = 0` counts as successful activation. Other
 
 ## Local State
 
-Production mode (default) writes **no local files at all**. Completion is not tracked on disk; instead the install id is derived deterministically from the hardware serial number (UUID v5), so retries reuse the same server-side `Idempotency-Key` and the agent stops re-activating only because the startup task and binary delete themselves after success. Blocked domains, offline manufacturing networks, retryable failures, and fatal server responses leave nothing behind.
+Production mode stores only the minimal activation state in `%ProgramData%\TelemetryService\activation_state.json`; it does not persist logs. After the location-free request succeeds, `initial_request_succeeded` is saved before waiting for coordinates. On restart, that marker skips the first request and activation resumes at location acquisition. The install id is derived deterministically from the hardware serial number, and each stage uses a stable idempotency key. After the location-complete request succeeds, the startup task and binary remove themselves.
 
 ### Debug State
 
@@ -110,7 +110,7 @@ With `TELEMETRY_DEBUG=1`, the agent keeps a durable JSON state file for troubles
 %ProgramData%\TelemetryService\activation_state.json
 ```
 
-It records a random `install_id`, `activated`, `activation_id`, `attempt_count`, and timestamps, and is used to skip activation when `activated = true`. Corrupt JSON is renamed to `activation_state.json.corrupt.<timestamp>`.
+The state records the stable `install_id`, `initial_request_succeeded`, `activated`, `activation_id`, `attempt_count`, and timestamps. The initial-stage marker is written immediately after the first request succeeds. Corrupt JSON is renamed to `activation_state.json.corrupt.<timestamp>`.
 
 ## Logs
 

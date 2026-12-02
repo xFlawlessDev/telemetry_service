@@ -526,6 +526,32 @@ mod tests {
     }
 
     #[test]
+    fn form_fields_should_send_null_coordinates_for_location_free_request() {
+        let mut device = device();
+        device.latitude = None;
+        device.longitude = None;
+        device.accuracy_meters = None;
+
+        let fields = device.form_fields();
+
+        assert!(
+            fields
+                .iter()
+                .any(|(name, value)| *name == "latitude" && value == "null")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(name, value)| *name == "longitude" && value == "null")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(name, value)| *name == "accuracy_meters" && value == "null")
+        );
+    }
+
+    #[test]
     fn form_fields_should_keep_required_fields_in_send_order() {
         let names: Vec<&str> = device()
             .form_fields()
