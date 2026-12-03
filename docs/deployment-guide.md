@@ -170,9 +170,9 @@ Saat user pertama login, Scheduled Task menjalankan agent. Agent akan:
 3. setelah restart, melewati request awal jika status tersebut sudah tersimpan dan melanjutkan menunggu koordinat di luar block zone;
 4. mengirim request dengan lokasi setelah koordinat tersedia;
 5. retry jika offline/server belum tersedia;
-6. setelah request dengan lokasi sukses, menghapus startup task dan keluar.
+6. setelah request dengan lokasi sukses, menghapus file state dan startup task lalu keluar.
 
-> **Catatan state:** mode produksi menyimpan `activation_state.json` berisi status tahap aktivasi agar request pertama tidak diulang setelah restart. State dibersihkan bersama folder aplikasi saat self-delete berhasil.
+> **Catatan state:** mode produksi menyimpan `activation_state.json` berisi status tahap aktivasi agar request pertama tidak diulang setelah restart. File state dihapus setelah request dengan lokasi sukses; kegagalan menghapus hanya dicatat di log dan tidak membatalkan aktivasi.
 
 > **Catatan jaringan:** `ip_public` aktif secara default, jadi agent menghubungi endpoint IP (`TELEMETRY_IP_PUBLIC_URL` bila diset, lalu `api.ipify.org` sebagai fallback) selain `register.axiooworld.com`. Kalau lookup gagal atau diblokir, field dikirim sebagai `null` dan aktivasi tetap lanjut. Pastikan host ini diizinkan di jaringan target, atau matikan field-nya dengan `TELEMETRY_SEND_IP_PUBLIC=0`.
 

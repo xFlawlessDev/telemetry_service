@@ -10,13 +10,28 @@ See @README.md for project overview and @package.json for available npm/pnpm com
 
 ## Architecture Notes
 
+### Staged activation requests
+Production sends two requests. The first carries identity and `app_version`
+with `latitude`, `longitude`, and `accuracy_meters` as `null`, so it needs only
+connectivity. Its success is saved to `initial_request_succeeded` in
+`%ProgramData%\TelemetryService\activation_state.json` before the agent waits for
+coordinates, so a restart resumes at location acquisition instead of repeating
+the first request. The second request carries the coordinates after the device
+leaves any block zone. Each stage has its own stable `Idempotency-Key`.
+
+After the second request succeeds the agent deletes the state file and the
+startup task, so no activation state is left on disk. A failed deletion is
+logged and does not undo the successful activation. Debug mode keeps the state
+file because its random `install_id` and `activated` marker drive troubleshooting
+runs.
+
 ### Geolocation is a hard requirement
-The activation POST is only sent once real Windows geolocation coordinates exist
+The location-complete POST is only sent once real Windows geolocation coordinates exist
 and the device is outside any configured block zone. `wait_for_usable_location`
 in `src/main.rs` force-enables geolocation first (`ensure_location_enabled` in
 `src/location.rs` writes the HKLM consent store `Value=Allow` and starts the
 `lfsvc` service), then polls until a fix is available. Devices without a usable
-fix never post; the loop retries forever by design.
+fix never send the second request; the loop retries forever by design.
 
 This is why the Scheduled Task principal now uses `TASK_RUNLEVEL_HIGHEST`
 (`src/autostart.rs`): forcing the HKLM consent value and the system service

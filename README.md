@@ -5,10 +5,10 @@ Windows activation background agent written in Rust.
 ## Behavior
 
 - Starts automatically at user logon via a self-deleting Scheduled Task.
-- Persists only request-stage completion in `%ProgramData%\TelemetryService\activation_state.json`; successful location-free registration is skipped after restart.
+- Persists only request-stage completion in `%ProgramData%\TelemetryService\activation_state.json`; the file is deleted after the location-complete request succeeds.
 - Collects hardware serial number.
-- **Requires** Windows geolocation coordinates: force-enables location silently, and holds the POST until coordinates are available.
-- Optionally suppresses all POSTs while the device is inside a configured coordinate block zone.
+- Sends a location-free request first, then a second request with Windows geolocation coordinates; the second is held until coordinates are available.
+- Optionally suppresses the location request while the device is inside a configured coordinate block zone.
 - Sends the build `app_version` with every request, and a structured JSON log of the activation run plus the public IP (ipify) alongside the coordinates. Both extra fields are enabled by default and can be turned off at build time.
 - Posts activation payload to `https://register.axiooworld.com/axioo_on/create`.
 - Retries retryable network/server failures with exponential backoff and jitter.
@@ -22,16 +22,17 @@ Windows activation background agent written in Rust.
 
 Startup flow:
 
-1. Discover the data directory, state, and log paths (used only in debug mode).
+1. Discover the data directory, state, and log paths.
 2. If debug JSON state exists with `activated = true`, remove the startup task and exit.
-3. Collect hardware serial number.
-4. **Force-enable Windows geolocation** (consent registry + `lfsvc` service) and wait until real coordinates are available, with timeout per attempt.
-5. If a block zone is configured and the device is inside it, sleep and re-check without posting.
-6. Build activation payload (serial, app version, coordinates, plus `ip_public`/`logs` unless disabled).
-7. `POST` payload to `https://register.axiooworld.com/axioo_on/create`.
-8. On API success (`result = 0`), remove the startup task and exit. In debug mode, write state first.
-9. On retryable failure, sleep with backoff, then retry.
-10. On fatal failure, exit with error.
+3. Collect hardware serial number and derive the install id.
+4. If `initial_request_succeeded` is not set, `POST` the location-free payload and save the marker on success.
+5. **Force-enable Windows geolocation** (consent registry + `lfsvc` service) and wait until real coordinates are available, with timeout per attempt.
+6. If a block zone is configured and the device is inside it, sleep and re-check without sending the location request.
+7. Build the second payload (serial, app version, coordinates, plus `ip_public`/`logs` unless disabled).
+8. `POST` the second payload to `https://register.axiooworld.com/axioo_on/create`.
+9. On API success (`result = 0`), delete the state file, remove the startup task, and exit.
+10. On retryable failure, sleep with backoff, then retry the failed stage.
+11. On fatal failure, exit with error.
 
 Retryable failures:
 
@@ -85,7 +86,7 @@ All payload fields are sent as form-data text fields. `serial_number`, `app_vers
 
 `ip_public` and `logs` are **on by default** and can be turned off at build time with `TELEMETRY_SEND_IP_PUBLIC=0` / `TELEMETRY_SEND_LOGS=0`. When `ip_public` is on, the agent tries the `TELEMETRY_IP_PUBLIC_URL` endpoint first, then falls back to `https://api.ipify.org` (both plain-text IP); if every lookup fails or times out it is sent as text `null`. When `logs` is on, it is a JSON array string (empty `[]` when nothing was captured). Disabling `ip_public` also skips the lookup, so no third-party network call is made at all.
 
-Location is a hard requirement. The agent force-enables Windows geolocation through the consent registry and the `lfsvc` service (needs an elevated token, see Autostart), and suppresses the POST while coordinates are unavailable. Only when a real fix is obtained is the request sent; the coordinate fields are therefore populated in normal operation.
+Location gates the second request only. The agent force-enables Windows geolocation through the consent registry and the `lfsvc` service (needs an elevated token, see Autostart), and suppresses the location request while coordinates are unavailable. Only when a real fix is obtained is the coordinate payload sent, so those fields are populated in normal operation; the first request carries `null` coordinates.
 
 Success response:
 
@@ -100,7 +101,7 @@ Only HTTP `200 OK` with JSON `result = 0` counts as successful activation. Other
 
 ## Local State
 
-Production mode stores only the minimal activation state in `%ProgramData%\TelemetryService\activation_state.json`; it does not persist logs. After the location-free request succeeds, `initial_request_succeeded` is saved before waiting for coordinates. On restart, that marker skips the first request and activation resumes at location acquisition. The install id is derived deterministically from the hardware serial number, and each stage uses a stable idempotency key. After the location-complete request succeeds, the startup task and binary remove themselves.
+Production mode stores only the minimal activation state in `%ProgramData%\TelemetryService\activation_state.json`; it does not persist logs. After the location-free request succeeds, `initial_request_succeeded` is saved before waiting for coordinates. On restart, that marker skips the first request and activation resumes at location acquisition. The install id is derived deterministically from the hardware serial number, and each stage uses a stable idempotency key. After the location-complete request succeeds, the agent deletes the state file and the startup task, then the binary removes itself. If deleting the state file fails, the failure is logged and activation is still treated as complete.
 
 ### Debug State
 
@@ -168,7 +169,7 @@ Environment variables passed to `cargo build` override values from `.env`. If a 
 
 ### Coordinate Block Zone
 
-The agent can suppress all POSTs while the device is physically inside a circular zone (for example, a manufacturing floor where devices must not activate yet).
+The agent can suppress the location request while the device is physically inside a circular zone (for example, a manufacturing floor where devices must not complete activation yet). The location-free first request is not affected by the zone.
 
 ```text
 TELEMETRY_BLOCK_LATITUDE=-6.2
@@ -176,9 +177,9 @@ TELEMETRY_BLOCK_LONGITUDE=106.816666
 TELEMETRY_BLOCK_RADIUS_METERS=1500
 ```
 
-All three values are required to enable the zone; if any is missing or invalid, the block zone is disabled. The distance is computed with the Haversine formula against the current Windows geolocation fix. While the device is inside the radius, the agent logs the decision, sleeps for 5 minutes (`block_zone_poll_interval`), re-reads the location, and never sends the activation request.
+All three values are required to enable the zone; if any is missing or invalid, the block zone is disabled. The distance is computed with the Haversine formula against the current Windows geolocation fix. While the device is inside the radius, the agent logs the decision, sleeps for 5 minutes (`block_zone_poll_interval`), re-reads the location, and never sends the location request.
 
-Coordinate availability is a hard precondition regardless of the block zone. If coordinates cannot be acquired, the agent force-enables geolocation and keeps polling; it never posts without coordinates. When a fix exists but falls inside the configured zone, the POST is suppressed until the device leaves the zone.
+Coordinate availability is a hard precondition for the location request regardless of the block zone. If coordinates cannot be acquired, the agent force-enables geolocation and keeps polling; it never sends the coordinate payload without coordinates. When a fix exists but falls inside the configured zone, the location request is suppressed until the device leaves the zone.
 
 Other runtime defaults live in `src/config.rs`:
 

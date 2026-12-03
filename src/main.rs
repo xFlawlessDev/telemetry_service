@@ -137,6 +137,17 @@ async fn remove_dir_if_exists(path: &Path) -> AppResult<()> {
     }
 }
 
+async fn remove_file_if_exists(path: &Path) -> AppResult<()> {
+    match fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(AppError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 async fn run(
     config: AppConfig,
     paths: AppPaths,
@@ -236,9 +247,10 @@ async fn run_stateless(
         let device = device.clone().with_logs(log_buffer.snapshot_json());
         match client.activate(location_request_id, &device).await {
             Ok(_) => {
-                state.mark_activated(install_id.to_string());
-                save_state_atomic(&paths.state_file, &state).await?;
                 info!(%install_id, attempt = attempt_count, "registration succeeded");
+                if let Err(error) = remove_file_if_exists(&paths.state_file).await {
+                    warn!(%error, "failed to remove activation state after success");
+                }
                 cleanup_autostart(&config).await?;
                 schedule_app_removal_if_requested(options);
                 return Ok(());
@@ -601,6 +613,18 @@ mod tests {
         let options = parse_options(["--reset-state".to_owned()]);
 
         assert_eq!(options.command, Some(CliCommand::ResetState));
+    }
+
+    #[tokio::test]
+    async fn remove_file_if_exists_should_remove_state_and_ignore_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activation_state.json");
+        tokio::fs::write(&path, b"{}").await.unwrap();
+
+        remove_file_if_exists(&path).await.unwrap();
+        assert!(!path.exists());
+
+        remove_file_if_exists(&path).await.unwrap();
     }
 
     fn snapshot(latitude: Option<f64>, longitude: Option<f64>) -> location::LocationSnapshot {
